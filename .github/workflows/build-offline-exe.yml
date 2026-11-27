@@ -1,4 +1,3 @@
-.github/workflows/build-offline-exe.yml# Buduje OneClient 2.13.0 z modyfikacja "konta offline" dla Windows:
 # portable oneclient_app.exe + instalator NSIS *-setup.exe (unsigned).
 #
 # Wymagania w repo: plik OneClient-offline-mode-v2.13.0.zip uploadowany do
