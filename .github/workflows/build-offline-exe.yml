@@ -1,0 +1,125 @@
+.github/workflows/build-offline-exe.yml# Buduje OneClient 2.13.0 z modyfikacja "konta offline" dla Windows:
+# portable oneclient_app.exe + instalator NSIS *-setup.exe (unsigned).
+#
+# Wymagania w repo: plik OneClient-offline-mode-v2.13.0.zip uploadowany do
+# glownego katalogu repo (ten sam zip co w paczce deliverables).
+#
+# Uruchamianie: zakladka Actions -> "Build OneClient Offline EXE (Windows)"
+# -> Run workflow. Wynik: sekcja Artifacts w podsumowaniu runu.
+#
+# Kroki buildu sa 1:1 z oficjalnym workflow nightly Polyfrost
+# (.github/workflows/oneclient_nightly.yml, leg windows-latest):
+# - ten sam pin akcji (checkout / rust-toolchain / rust-cache / binstall / upload-artifact),
+# - ten sam profil release (thin LTO zamiast fat - zgodnie z nightly),
+# - ten sam skrypt bundle-crt.py dolaczajacy DLL VC++ runtime do instalatora,
+# - cargo-packager w wersji 0.11.8 (dokladnie jak upstream).
+
+name: Build OneClient Offline EXE (Windows)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: build-offline-exe
+  cancel-in-progress: true
+
+env:
+  # Profil jak w oficjalnym nightly upstreamu: thin LTO zamiast fat LTO -
+  # znacznie krotszy build, niemal identyczna wydajnosc binarki.
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+  # Zapytania sqlx kompiluja sie z commitnietego cache .sqlx/ - baza danych nie jest potrzebna.
+  SQLX_OFFLINE: 'true'
+
+jobs:
+  windows:
+    name: Windows x64 - portable exe + instalator NSIS
+    runs-on: windows-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Wypakuj zrodla offline-mode z zipa
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path 'src-tmp' -Force | Out-Null
+          tar -xf 'OneClient-offline-mode-v2.13.0.zip' -C 'src-tmp'
+          $root = $null
+          if (Test-Path 'src-tmp/Cargo.toml') {
+            $root = (Resolve-Path 'src-tmp').Path
+          } else {
+            foreach ($item in (Get-ChildItem 'src-tmp' -Force)) {
+              if ($item.PSIsContainer -and (Test-Path (Join-Path $item.FullName 'Cargo.toml'))) {
+                $root = $item.FullName
+                break
+              }
+            }
+          }
+          if (-not $root) {
+            Write-Error 'Cargo.toml not found inside the uploaded zip - is this the right file?'
+            exit 1
+          }
+          if (-not (Test-Path (Join-Path $root 'distribution/windows/bundle-crt.py'))) {
+            Write-Error 'distribution/windows/bundle-crt.py missing - the zip does not contain full sources'
+            exit 1
+          }
+          "SRC_DIR=$($root -replace '\\', '/')" >> $env:GITHUB_ENV
+          Write-Host "Source directory: $root"
+
+      - name: Setup Rust (stable - ten sam pin co CI upstreamu)
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable @ 2026-07-16
+        with:
+          toolchain: stable
+
+      - name: Cache buildu Rust
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workdirs: ${{ env.SRC_DIR }}
+          cache-on-failure: true
+
+      - name: Build binarki (release)
+        working-directory: ${{ env.SRC_DIR }}
+        shell: bash
+        run: cargo build --release --bin oneclient_app
+
+      - name: Dolacz app-local VC++ runtime (skrypt upstreamu, wymaga VS na runnerze)
+        working-directory: ${{ env.SRC_DIR }}
+        shell: bash
+        run: python3 distribution/windows/bundle-crt.py
+
+      - name: Setup cargo-binstall
+        uses: cargo-bins/cargo-binstall@e00d2c94cc0067b77737821097a62d91c0301baa # v1.21.1
+
+      - name: "Instalacja cargo-packager 0.11.8 (prebuilt, fallback: build ze zrodel)"
+        shell: bash
+        run: |
+          cargo binstall --no-confirm --force cargo-packager@0.11.8 \
+            || cargo install cargo-packager --version 0.11.8 --locked --force
+
+      - name: Pakowanie instalatora NSIS (unsigned)
+        working-directory: ${{ env.SRC_DIR }}
+        shell: bash
+        env:
+          CI: 'true'
+        run: cargo packager --release --formats nsis --verbose
+
+      - name: Upload portable oneclient_app.exe
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: OneClient-offline-portable-exe
+          path: ${{ env.SRC_DIR }}/target/release/oneclient_app.exe
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload instalatora *-setup.exe
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: OneClient-offline-setup-exe
+          path: ${{ env.SRC_DIR }}/target/release/*-setup.exe
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
